@@ -2,6 +2,13 @@
 
 PLAN.md의 마일스톤을 실행 단위로 분해. 완료 시 체크하고, 검증 결과는 context-notes.md에 기록.
 
+> **⛔ main push · Drive 올리기 보류 — cae00 5차 라운드 동결 (2026-11-23 `hwaxportal-87`)**
+> 문서 커밋도 올리지 않는다. 로컬 커밋 · 가지 작업은 계속한다.
+> 5차에 실을 판은 **`7374d86`** — SIF sha256 `e0cff7c9…0a48` · 캐시 열쇠 `ad1cc245…0c7c` ·
+> Drive `dist-20261123-161347Z`. 지금 main · 배치본 · Drive 가 모두 이 판으로 한 판이다.
+> **커밋 하나만 올라가도 허브가 열쇠를 다시 재서 cae00 이 앱을 못 띄운다.**
+> 해제 조건은 **`hwaxportal-87` 이 cae00 수신을 알려 오는 것**이다. 알리면 이 블록을 지우고 쌓인 커밋을 올린다.
+
 ## 사전 준비 (완료분 포함)
 
 - [x] 참조 자산 분석 — ExpertAgents / 소개영상 zip 스택 / ReportArchive 입력 계약
@@ -294,9 +301,10 @@ tts_client·mux 는 있었지만 어느 창구도 부르지 않았고, 목소리
       wide-16x9(78→90)·short-9x16 도 같았다. 포맷 전수 회귀 테스트로 관계를 못박음
 - [ ] 배치 — **클릭 검증이 끝날 때까지 미룬다**(dev 를 073d205 로 묶어 둠, Drive 와 어긋나지 않게)
 
-### ⛔ 배포 사슬이 허브 장애로 막혀 있다 (2026-11-17 08:5x 확인)
+### 허브 장애로 배포 사슬이 막혔던 일 — **해결됨** (2026-11-17 발생 · 11-22 복구 확인)
 
-push 까지는 끝냈다 — `origin/main = 9029df9`. **SIF 재빌드·라이브 전환·배치본 검증은 못 한다.**
+그날은 push 까지만 하고 멈췄다(`origin/main = 9029df9`). 지금은 아니다 — 11-22 이후
+재빌드·전환·검증이 정상이다. 같은 증상이 또 나면 아래가 그때의 진단 기록이다.
 
 - 앱은 **08:06 에 내려갔다.** 포트 9529 무응답, uvicorn pid 1939254 없음.
 - 원인은 WDA 가 아니다 — **허브 PostgreSQL(5732)이 죽어 있고** 런처가 포트 할당을 못 해
@@ -307,9 +315,9 @@ push 까지는 끝냈다 — `origin/main = 9029df9`. **SIF 재빌드·라이브
 - 허브 워치독은 이미 복구를 시도하다 백오프에 들어갔다(postgres 6회·caddy 6회·mailhog 5회).
 - **이건 박스 전체(모든 앱)에 걸린 장애라 WDA 세션이 단독으로 손대지 않는다.**
   인스턴스를 전부 내렸다 올려야 하고, 그 사이 다른 앱·다른 세션이 끊긴다.
-- 허브가 서면 할 일 — `redeploy-app.sh web-design-agents --rebuild` → health 의
-  `version`·`formats["delib-16x9"]` 확인 → **QA 게이트 포함** 배치본 검증 → 포털에
-  main 판·Drive dist·SIF sha256 전달.
+- 같은 증상의 알아보는 법 — `apptainer exec instance://heax-pg /bin/true` 가
+  `transport endpoint is not connected` 면 fuse 마운트가 죽은 것이고 **WDA 쪽 원인이 아니다.**
+  앱 로그에는 `port allocation failed … port 5732 … Connection refused` 만 쌓인다.
 
 ### 포털 통합이 멈춰 있는 지점 (2026-11-07 확인)
 막힌 것이 아니다 — 스위치는 11-02 부터 켜져 있고 단추도 있다. `POST /agent/deck/jobs` 가
