@@ -1713,6 +1713,9 @@ def format_list() -> dict:
 def module_list(
     kind: Annotated[ModuleKindArg | None, Field(
         description="이 종류만 추린다. 비우면 전부 돌려준다.")] = None,
+    limit: Annotated[int, Field(
+        description="돌려줄 모듈 수의 최대치. 잘리면 truncated·total 로 밝힌다.",
+        ge=1, le=200)] = 60,
 ) -> dict:
     """씬을 무엇으로 채울 수 있는지의 정본 목록 — 템플릿·은유·테마 카탈로그다.
 
@@ -1734,9 +1737,17 @@ def module_list(
                 state, "NO_SUCH_KIND", f"해당 종류의 모듈이 없다: {kind}",
                 f"쓸 수 있는 kind: {', '.join(kinds)}",
             )
+    total = len(rows)
+    rows = rows[: max(1, int(limit))]
+    truncated = total > len(rows)
+    hint = "모듈 카탈로그다. id 를 scenario_patch 의 set_tpl 대상이나 씬 조립의 tpl 로 쓴다."
+    if truncated:
+        hint += (f" 전체 {total}건 중 {len(rows)}건만 실었다 — kind 로 추리거나 limit 을 올려라.")
     return ok_envelope(
-        state, {"count": len(rows), "kind": kind, "modules": rows},
-        "모듈 카탈로그다. id 를 scenario_patch 의 set_tpl 대상이나 씬 조립의 tpl 로 쓴다.",
+        state,
+        {"count": len(rows), "total": total, "truncated": truncated,
+         "kind": kind, "modules": rows},
+        hint,
     )
 
 
@@ -1761,10 +1772,18 @@ def meeting_list(
     metas = _engine().store.list_meetings()
     rows = [json.loads(m.model_dump_json()) for m in metas]
     rows.sort(key=lambda m: m.get("created_at") or "", reverse=True)
+    # 잘랐으면 잘랐다고 밝힌다(계약 C8) — 109건 중 20건만 주면서 count 20 만 적으면
+    # 받는 쪽은 전부 본 줄 안다. 조용한 절단은 거짓이다.
+    total = len(rows)
     rows = rows[: max(1, int(limit))]
+    truncated = total > len(rows)
+    hint = "심의 목록이다. meeting_status 로 진행 현황을, meeting_minutes 로 회의록을 읽어라."
+    if truncated:
+        hint += f" 전체 {total}건 중 최신 {len(rows)}건만 실었다 — 더 보려면 limit 을 올려라."
     return ok_envelope(
-        state, {"count": len(rows), "meetings": rows},
-        "심의 목록이다. meeting_status 로 진행 현황을, meeting_minutes 로 회의록을 읽어라.",
+        state,
+        {"count": len(rows), "total": total, "truncated": truncated, "meetings": rows},
+        hint,
     )
 
 

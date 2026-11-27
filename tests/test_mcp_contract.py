@@ -132,3 +132,31 @@ def test_vocabulary_literals_match_their_source_constants():
 
     _assert_vocab_matches()
     _assert_ops_match()
+
+
+def test_list_tools_declare_truncation(tools):
+    """C8 — 잘랐으면 잘랐다고 밝힌다. 109건 중 20건을 주면서 count 20 만 적으면 거짓이다."""
+    from wdweb.deliberation import call_tool
+
+    few = call_tool("meeting_list", limit=1)["data"]
+    assert {"count", "total", "truncated"} <= set(few)
+    if few["total"] > 1:
+        assert few["truncated"] is True
+        assert few["count"] == 1
+
+    mods = call_tool("module_list", limit=1)["data"]
+    assert {"count", "total", "truncated"} <= set(mods)
+    if mods["total"] > 1:
+        assert mods["truncated"] is True
+
+    # 한도를 넘겨 받으면 truncated 는 거짓이어야 한다 — 거꾸로도 거짓말이면 안 된다
+    allm = call_tool("meeting_list", limit=200)["data"]
+    assert allm["truncated"] is (allm["total"] > allm["count"])
+
+
+def test_unbounded_list_tools_have_a_limit(tools):
+    """목록을 돌려주는 도구에는 한도 인자가 있어야 한다 — 없으면 응답이 무한정 커진다."""
+    by_name = {t.name: t for t in tools}
+    for name in ("meeting_list", "module_list"):
+        props = (by_name[name].inputSchema or {}).get("properties") or {}
+        assert "limit" in props, f"{name} 에 limit 이 없다"
