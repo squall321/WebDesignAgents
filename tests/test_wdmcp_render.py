@@ -135,20 +135,40 @@ def _ffprobe_duration(path: Path) -> float:
 def test_render_submit_input_validation(mcp_env):
     async def scenario(client):
         both_missing = await call(client, "render_submit", {})
-        bad_target = await call(
-            client, "render_submit", {"build_dir": "/tmp", "targets": ["gif"]}
-        )
         no_dir = await call(
             client, "render_submit", {"build_dir": str(mcp_env / "no-such-dir")}
         )
         unknown_job = await call(client, "render_status", {"job_id": "rj-none"})
-        return both_missing, bad_target, no_dir, unknown_job
+        return both_missing, no_dir, unknown_job
 
-    both_missing, bad_target, no_dir, unknown_job = run_mcp(scenario)
+    both_missing, no_dir, unknown_job = run_mcp(scenario)
     assert both_missing["error"]["code"] == "INVALID_INPUT"
-    assert bad_target["error"]["code"] == "INVALID_TARGETS"
     assert no_dir["error"]["code"] == "BUILD_DIR_NOT_FOUND"
     assert unknown_job["error"]["code"] == "NOT_FOUND"
+
+
+def test_bad_render_target_is_refused_by_the_schema(mcp_env):
+    """targets 는 닫힌 어휘다 — 스키마가 허용값을 적어 막는다(계약 C3).
+
+    본문의 INVALID_TARGETS 봉투는 그대로 있고(웹은 이 함수를 직접 부른다), MCP 길에서만
+    pydantic 이 먼저 답한다.
+    """
+    async def scenario(client):
+        return await client.call_tool(
+            "render_submit", {"build_dir": "/tmp", "targets": ["gif"]}
+        )
+
+    res = run_mcp(scenario)
+    assert res.isError
+    text = res.content[0].text
+    assert "gif" in text
+    for allowed in ("video", "pptx", "docx"):
+        assert allowed in text, text
+
+
+def test_bad_render_target_still_gets_the_envelope_on_the_direct_path(mcp_env):
+    out = server.render_submit(build_dir="/tmp", targets=["gif"])
+    assert out["error"]["code"] == "INVALID_TARGETS"
 
 
 def test_render_submit_entry_not_found(mcp_env, tmp_path):

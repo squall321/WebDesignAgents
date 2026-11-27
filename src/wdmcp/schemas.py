@@ -1,7 +1,7 @@
 # wdmcp 툴 11종의 입출력 pydantic 스키마 — PLAN §3 툴 부록의 실체 (봉투 data 페이로드 정본)
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -420,3 +420,112 @@ class QaRunOut(ToolModel):
     gates: list[str] | None = None
     passed: bool
     results: list[QaGateResult] = Field(default_factory=list)
+
+
+# ── scenario_patch 연산 (MCP 공통 계약 C5) ────────────────────────────────
+#
+# 종전에는 `ops: list[dict]` 라 스키마가 자유형 객체였다. 모델은 인자 스키마만 보고
+# 값을 짓는데, 자유형이면 어떤 열쇠가 있는지 알 수 없어 지어낸다. 연산마다 모델을
+# 두고 `op` 를 판별자로 묶어 $defs 에 이름이 드러나게 한다.
+#
+# 연산 이름의 정본은 wdpipeline.patch.OPS 다 — 어긋나면 기동에서 터진다(_assert_ops_match).
+
+
+class _SceneOp(BaseModel):
+    """씬 하나를 가리키는 연산의 공통 부분."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scene: str = Field(description="대상 씬 이름. scene_list 가 돌려준 name 을 그대로 쓴다.",
+                       min_length=1)
+
+
+class SetDataOp(_SceneOp):
+    """씬 데이터의 한 칸을 바꾼다."""
+
+    op: Literal["set_data"]
+    path: str = Field(description="씬 data 안의 점 경로. 예: decision.points 또는 steps.0.what.",
+                      min_length=1)
+    value: Any = Field(description="새 값. 템플릿 스키마의 꼴·자수 상한을 지켜야 한다.")
+
+
+class SetNarrationOp(_SceneOp):
+    """씬 내레이션 대본을 바꾼다."""
+
+    op: Literal["set_narration"]
+    text: str = Field(description="새 내레이션 대본. 길이는 게이트 2 가 씬 길이와 대조한다.")
+
+
+class SetDurOp(_SceneOp):
+    """씬 재생 길이를 바꾼다."""
+
+    op: Literal["set_dur"]
+    dur: float = Field(description="재생 길이(초).", gt=0, le=300)
+
+
+class SetTplOp(_SceneOp):
+    """씬 템플릿을 갈아끼운다."""
+
+    op: Literal["set_tpl"]
+    tpl: str = Field(description="템플릿 참조. 예: process@1. 고를 수 있는 값은 module_list 가 돌려준다.",
+                     min_length=1)
+
+
+class SetStillsOp(_SceneOp):
+    """씬의 대표 스틸 시각을 바꾼다."""
+
+    op: Literal["set_stills"]
+    stills: list[float] = Field(description="스틸 시각 목록(초). 씬 길이 안이어야 한다.",
+                                min_length=1, max_length=10)
+
+
+class RemoveSceneOp(_SceneOp):
+    """씬을 뺀다."""
+
+    op: Literal["remove_scene"]
+
+
+class ReorderOp(BaseModel):
+    """씬 순서를 바꾼다."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["reorder"]
+    names: list[str] = Field(description="새 순서의 씬 이름 전부. 빠진 씬이 있으면 거부된다.",
+                             min_length=1)
+
+
+class InsertSceneOp(BaseModel):
+    """씬을 새로 끼운다."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["insert_scene"]
+    after: str = Field(description="이 씬 뒤에 끼운다. 맨 앞에 두려면 빈 문자열.")
+    tpl: str = Field(description="새 씬의 템플릿 참조. 예: x-next@1.", min_length=1)
+    data: dict[str, Any] = Field(description="새 씬의 data. 그 템플릿 스키마를 만족해야 한다.")
+    name: str | None = Field(default=None, description="씬 이름. 비우면 서버가 짓는다.")
+    dur: float | None = Field(default=None, description="재생 길이(초). 비우면 템플릿 기본값.",
+                              gt=0, le=300)
+
+
+PatchOp = Annotated[
+    SetDataOp | SetNarrationOp | SetDurOp | SetTplOp | SetStillsOp
+    | RemoveSceneOp | ReorderOp | InsertSceneOp,
+    Field(discriminator="op"),
+]
+
+
+def _assert_ops_match() -> None:
+    """PatchOp 유니온이 wdpipeline.patch.OPS 와 어긋나면 기동에서 터뜨린다."""
+    from wdpipeline.patch import OPS
+
+    declared = {
+        get_args(m.model_fields["op"].annotation)[0]
+        for m in (SetDataOp, SetNarrationOp, SetDurOp, SetTplOp, SetStillsOp,
+                  RemoveSceneOp, ReorderOp, InsertSceneOp)
+    }
+    if declared != set(OPS):
+        raise RuntimeError(
+            f"PatchOp 가 patch.OPS 와 어긋난다 — 모델 {sorted(declared)} / 정본 {sorted(OPS)}"
+        )

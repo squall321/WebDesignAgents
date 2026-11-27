@@ -98,9 +98,6 @@ def test_meeting_start_requires_participants(mcp_env):
 
 def test_meeting_start_rejects_bad_type_and_unknown_persona(mcp_env):
     async def scenario(client):
-        bad_type = await call(
-            client, "meeting_start", {"topic": "t", "type": "dfmea", "participants": [ST]}
-        )
         unknown = await call(
             client, "meeting_start", {"topic": "t", "type": "brainstorm", "participants": ["vis-nobody"]}
         )
@@ -109,13 +106,38 @@ def test_meeting_start_rejects_bad_type_and_unknown_persona(mcp_env):
             "meeting_start",
             {"topic": "t", "type": "brainstorm", "participants": [ST], "run_id": "run-none"},
         )
-        return bad_type, unknown, bad_run
+        return unknown, bad_run
 
-    bad_type, unknown, bad_run = run_mcp(scenario)
-    assert bad_type["error"]["code"] == "INVALID_TYPE"
-    assert "scenario_build" in bad_type["error"]["hint"]
+    unknown, bad_run = run_mcp(scenario)
     assert unknown["error"]["code"] == "PERSONA_NOT_FOUND"
     assert bad_run["error"]["code"] == "RUN_NOT_FOUND"
+
+
+def test_bad_meeting_type_is_refused_by_the_schema_on_the_mcp_path(mcp_env):
+    """닫힌 어휘는 스키마가 막는다 — 모델이 값을 지어내지 못하게 하는 쪽이 먼저다(계약 C3).
+
+    종전에는 본문이 INVALID_TYPE 봉투로 돌려줬다. 이제 MCP 길에서는 pydantic 이 먼저
+    거부하고 **허용값 전부를 적어** 돌려준다 — 고치는 데 필요한 것이 그 목록이라 봉투의
+    hint 보다 낫다. 본문의 봉투는 사라지지 않았다(아래 직접 호출 테스트).
+    """
+    async def scenario(client):
+        return await client.call_tool(
+            "meeting_start", {"topic": "t", "type": "dfmea", "participants": [ST]}
+        )
+
+    res = run_mcp(scenario)
+    assert res.isError
+    text = res.content[0].text
+    assert "dfmea" in text
+    for allowed in ("brainstorm", "design_review", "format_review"):
+        assert allowed in text, text
+
+
+def test_bad_meeting_type_still_gets_the_envelope_on_the_direct_path(mcp_env):
+    """웹(call_tool)은 이 함수를 직접 부른다 — 그 길에는 스키마 검증이 없으므로 봉투가 답한다."""
+    out = server.meeting_start(topic="t", type="dfmea", participants=[ST])
+    assert out["error"]["code"] == "INVALID_TYPE"
+    assert "scenario_build" in out["error"]["hint"]
 
 
 def test_design_review_start_instructs_still_attachment(mcp_env):

@@ -10,13 +10,14 @@ import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, get_args
+from typing import Annotated, Any, Literal, get_args
 
 import structlog
 import yaml
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from wdcore.config import get_settings
 from wdcore.errors import WebDesignAgentsError
@@ -53,6 +54,7 @@ from .envelope import (
 from .schemas import (
     DOC_STYLES,
     PPTX_MODES,
+    PatchOp,
     DOC_TARGETS,
     RENDER_TARGETS,
     BriefingCard,
@@ -91,11 +93,77 @@ log = structlog.get_logger("wdmcp.server")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+# ── 인자 계약 (MCP 공통 계약 C2·C3·C4) ────────────────────────────────────
+#
+# 게이트웨이에는 cae00 기준 도구가 2,000개 가까이 모인다. 모델은 이름·설명·인자 스키마
+# 셋으로만 고르므로, 인자 설명이 비면 값을 지어내고 닫힌 어휘를 틀리게 적는다.
+# 닫힌 어휘는 **이미 코드에 상수로 있던 것**을 스키마로 옮긴 것이다 — 두 군데가 같은 말을
+# 하지 않도록 상수와 대조해 기동에서 검사한다(_assert_vocab_matches).
+#
+# 이름에 Arg 를 붙이는 까닭 — 이 모듈은 이미 같은 뜻의 **enum·모델**을 import 하고 있다
+# (wdcore.models.MeetingType 등). 접미 없이 쓰면 그것을 가려서 `MeetingType(type)` 가
+# `Cannot instantiate typing.Literal` 로 죽는다 — stdio 스모크가 그렇게 잡아 줬다.
+
+MeetingTypeArg = Literal["brainstorm", "design_review", "tradeoff",
+                      "scenario_build", "module_review", "format_review"]
+RenderTargetArg = Literal["video", "pptx", "html", "pdf", "docx"]
+DocStyleArg = Literal["report", "brief", "memo"]
+PptxModeArg = Literal["hybrid", "image"]
+SceneHtmlModeArg = Literal["light", "self"]
+ApprovalPointArg = Literal["participants", "scenario", "shipping", "action_items", "golden"]
+ApprovalDecisionArg = Literal["approve", "reject"]
+ModuleKindArg = Literal["scene-template", "metaphor", "theme"]
+# 게이트는 번호·이름 둘 다 받는다(wdqa.gates._normalize_gates). 스키마도 둘 다 적는다.
+GateNameArg = Literal["mapping", "length", "contrast", "font", "overflow",
+                   "determinism", "frame_match", "1", "2", "3", "4", "5", "6", "7"]
+
+_MeetingId = Annotated[str, Field(
+    description="meeting_start 가 돌려준 회의 id. 회의 본문·원장은 이 id 로만 닿는다.")]
+_RunId = Annotated[str, Field(
+    description="report_ingest 가 돌려준 실행 id. data/pipeline/{run_id}/ 아래에 "
+                "보고서·조각·시나리오가 쌓인다.")]
+
+
+def _assert_vocab_matches() -> None:
+    """Literal 과 그 원천 상수가 어긋나면 기동에서 터뜨린다.
+
+    주석으로 "상수에서 옮겼다" 고 적어 두면 다음 사람이 상수만 고치고 Literal 을 둔다 —
+    그러면 스키마가 조용히 거짓이 된다. 이 저장소가 여러 번 겪은 꼴이라 검사로 못박는다.
+    """
+    pairs = [
+        ("MeetingTypeArg", set(get_args(MeetingTypeArg)),
+         {getattr(k, "value", k) for k in MEETING_TEMPLATES}),
+        ("RenderTargetArg", set(get_args(RenderTargetArg)), set(RENDER_TARGETS)),
+        ("DocStyleArg", set(get_args(DocStyleArg)), set(DOC_STYLES)),
+        ("PptxModeArg", set(get_args(PptxModeArg)), set(PPTX_MODES)),
+    ]
+    for name, literal, source in pairs:
+        if literal != source:
+            raise RuntimeError(
+                f"{name} 이 원천 상수와 어긋난다 — Literal {sorted(literal)} / 상수 {sorted(source)}"
+            )
+
+
+_assert_vocab_matches()
+
+
 # HTTP(streamable) 모드는 wdweb 이 loopback 바인드 + Caddy 프록시 뒤에서 서빙하므로
 # Host 검증(DNS rebinding 보호)은 끈다 — ThermalShockMCP·LaminateAnalyzerMCP 와 동일 전제.
 # stdio 모드(경로 A)에는 이 설정이 영향을 주지 않는다.
+#
+# stateless_http=True — 요청마다 전송·세션을 새로 만들고 서버는 연결을 들고 있지 않는다
+# (2026-11-27 사용자 결정 "이 프로젝트는 모두 stateless 로").
+#
+# 바꾸기 전에 서버→클라이언트 채널을 전수 확인했다. stateless 에서 버려지는 넷
+# (elicitation · sampling · list_changed 알림 · roots)을 **한 곳도 쓰지 않는다.**
+#
+# 세션 친화성은 이미 끊어 둔 상태다. 유일하게 호출 사이를 잇던 것이 회의 원장인데,
+# `@_with_ledger` 가 호출마다 meeting_id 로 디스크에서 되살리고 저장한다(원장을 읽는 6곳이
+# 전부 그 데코레이터 안이다). 그래서 요청마다 SessionState 가 새로 생겨도 잃는 것이 없다.
+# 봉투의 session_id·started_at 은 요청마다 달라지지만 아무도 그 값을 열쇠로 쓰지 않는다.
 mcp = FastMCP(
     name="webdesignagents",
+    stateless_http=True,
     instructions=(
         "전문가 심의 기반 발표자료(영상/PPT) 자동 생성 플랫폼. 이 서버는 발언을 생성하지 않는다. "
         "일반 흐름: report_ingest → report_fragmentize → meeting_start(참가자 명시)로 심의를 열고 → "
@@ -496,12 +564,18 @@ def _with_ledger(fn):
     return wrapper
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 def meeting_personas() -> dict:
-    """회의에 넣을 수 있는 페르소나 로스터. meeting_start 의 participants 에 쓸 id 목록이다.
+    """회의에 넣을 수 있는 전문가 로스터 — meeting_start 의 participants 에 쓸 id 목록이다.
 
-    회의를 열기 전에 이걸 먼저 부르면 된다. 종전에는 유효한 id 를 알아내는 방법이
-    'participants 를 빈 배열로 보내 오류를 유발하는 것' 뿐이었다.
+    **회의를 열기 전에 먼저 부른다.** 여기 없는 id 를 넣으면 meeting_start 가 거절한다.
+    누가 무엇을 보는 사람인지(역할 · 관심사)까지 함께 오므로 심의 성격에 맞게 고를 수 있다.
+
+    돌려주는 것 — 페르소나마다 id · 이름 · 역할 · 한 줄 소개. 읽기 전용이고 인자가 없다.
+    고른 순서가 그대로 발언 순서가 되므로, 쟁점을 먼저 세울 사람을 앞에 두는 것이 좋다.
     """
     state = get_session()
     rows = [
@@ -525,11 +599,26 @@ def meeting_personas() -> dict:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False,
+    idempotentHint=False, openWorldHint=False,
+))
 @_with_ledger
 def meeting_start(
-    topic: str, type: str, participants: list[str], run_id: str | None = None,
-    format_id: str | None = None,
+    topic: Annotated[str, Field(description="회의 주제 한 문장. 브리핑 머리에 그대로 실린다.",
+                                min_length=1, max_length=200)],
+    type: Annotated[MeetingTypeArg, Field(description="회의 틀. 틀이 라운드 구성·인용 필수 여부를 정한다.")],
+    participants: Annotated[list[str], Field(
+        description="페르소나 id 배열(둘 이상). 확정 순서가 곧 발언 순서다. 고를 수 있는 "
+                    "id 는 meeting_personas 가 돌려준다. 비우면 로스터를 담은 오류 봉투가 "
+                    "돌아온다 — 스키마로 막지 않는 까닭은 그 안내가 더 쓸모 있어서다.",
+        max_length=8)],
+    run_id: Annotated[str | None, Field(
+        description="report_ingest 의 실행 id. 주면 그 조각들이 [F#] 근거이자 인용 "
+                    "화이트리스트가 된다. 없으면 보고서 근거 없이 연다.")] = None,
+    format_id: Annotated[str | None, Field(
+        description="포맷 id(예 delib-16x9). 주면 그 포맷의 명세·프리셋·교훈·골든이 "
+                    "[F#] 근거로 실린다. 고를 수 있는 값은 format_list 가 돌려준다.")] = None,
 ) -> dict:
     """회의를 생성한다. participants(페르소나 id 배열)는 명시 필수 — 확정 순서가 곧 발언 순서다.
 
@@ -627,14 +716,24 @@ def meeting_start(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False,
+    idempotentHint=False, openWorldHint=False,
+))
 @_with_ledger
-def meeting_get_briefing(meeting_id: str) -> dict:
-    """다음 발언자를 결정하고 그 발언자용 브리핑을 반환한다.
+def meeting_get_briefing(meeting_id: _MeetingId) -> dict:
+    """다음 발언자를 정하고 그 사람이 말하는 데 필요한 것을 한 묶음으로 준다.
 
-    브리핑 = 라운드 지시 + 페르소나 델타(최초 full → 이후 recall) + 지식카드 + 조각 [F#] +
-    모듈 축약 인덱스(회의당 최초 1회 full → 이후 ID recall) + 최근 턴 요지.
-    전달된 카드/조각 ID는 인용 화이트리스트(known_refs)에 축적된다.
+    턴을 내기 **직전마다** 부른다. 차례만 확인하려면 meeting_status 를 쓴다 — 그쪽은
+    읽기 전용이다.
+
+    ⚠ **이 도구는 읽기가 아니다.** 부를 때마다 전달 원장이 바뀐다 — 그 전문가에게 처음이면
+    페르소나 전문을, 두 번째부터는 짧은 회상만 준다. 그리고 **여기서 전달한 카드·조각 id 가
+    그대로 인용 화이트리스트(known_refs)가 된다.** 받지 않은 ref 를 인용하면 다음 턴이
+    환각으로 거부된다. 그러니 턴 없이 되풀이해 부르지 마라.
+
+    돌려주는 것 — 라운드 지시 · 발언자 · 페르소나(전문 또는 회상) · 지식카드 ·
+    근거 조각 [F#] · 모듈 축약 인덱스(회의당 1회) · 최근 턴 요지.
     """
     state = get_session()
     engine = _engine()
@@ -746,22 +845,43 @@ def meeting_get_briefing(meeting_id: str) -> dict:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False,
+    idempotentHint=False, openWorldHint=False,
+))
 @_with_ledger
 def meeting_submit_turn(
-    meeting_id: str,
-    round_no: int,
-    role: str,
-    content_md: str,
-    expert_id: str | None = None,
-    stance: str | None = None,
-    citations: list[dict] | None = None,
-    artifacts: list[dict] | None = None,
+    meeting_id: _MeetingId,
+    round_no: Annotated[int, Field(
+        description="이 발언이 속한 라운드 번호. 브리핑의 round.round_no 를 그대로 쓴다.",
+        ge=0, le=20)],
+    role: Annotated[SpeakerRole, Field(description="발언 역할. moderator 는 사회자 턴이다.")],
+    content_md: Annotated[str, Field(
+        description="발언 본문(마크다운). 인용 필수 라운드면 근거를 citations 에도 함께 싣는다.",
+        min_length=1)],
+    expert_id: Annotated[str | None, Field(
+        description="발언하는 전문가 id. role=expert 면 필수이고 브리핑의 speaker 와 같아야 한다.")] = None,
+    stance: Annotated[Stance | None, Field(
+        description="이 발언의 태도. 판정 집계에 쓰인다.")] = None,
+    citations: Annotated[list[Citation] | None, Field(
+        description="근거 인용. ref 는 브리핑이 준 known_refs 안의 것이어야 하고 그 밖은 "
+                    "환각으로 거부된다.", max_length=20)] = None,
+    artifacts: Annotated[list[Artifact] | None, Field(
+        description="이 턴이 낳은 산출물. verdict 라운드가 아닌데 decision 을 내면 라운드가 "
+                    "일찍 닫히므로 주의한다.", max_length=20)] = None,
 ) -> dict:
-    """발언 턴을 엔진 검증(차례·라운드·인용 필수·known_refs 실존)을 거쳐 기록한다.
+    """발언 한 턴을 검증해 기록하고 다음 발언자를 예고한다.
 
-    거부되면 ok=false와 TURN_REJECTED 사유·hint를 반환한다. 통과하면 다음 발언자를 예고한다.
-    citations 원소는 {"ref","quote"}, artifacts 원소는 {"type","content","owner_expert_id"?} 형식이다.
+    바로 앞에 meeting_get_briefing 을 부르고, 그 브리핑이 지목한 발언자로 낸다.
+
+    무엇을 검증하는가 — ①차례(브리핑이 지목한 사람인가) ②라운드 번호 ③인용 필수 라운드면
+    citations 가 있는가 ④**인용한 ref 가 그 회의에서 실제로 전달된 것인가**. ④에 걸리면
+    환각으로 보고 거부한다. 거부는 예외가 아니라 ok=false 봉투로 오고 사유와 고칠 길이 함께 온다.
+
+    **artifacts 주의** — verdict 라운드가 아닌데 decision 을 실으면 라운드가 일찍 닫혀
+    남은 사람이 말하지 못한다. 심사 라운드의 산출물은 finding 이다.
+
+    돌려주는 것 — 기록된 턴 번호 · 회의 상태 · 라운드 · 다음 발언자.
     """
     state = get_session()
     engine = _engine()
@@ -807,10 +927,22 @@ def meeting_submit_turn(
     return ok_envelope(state, data.model_dump(mode="json"), turn_accepted_instructions(next_info), meeting_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 @_with_ledger
-def meeting_status(meeting_id: str) -> dict:
-    """회의 진행 현황(라운드·턴 수·최근 논점·다음 발언자·전달 원장)을 요약한다."""
+def meeting_status(meeting_id: _MeetingId) -> dict:
+    """진행 중인 회의가 지금 어디까지 왔는지 요약한다 — 다음에 누가 말할 차례인지 포함.
+
+    턴을 내기 전에 차례와 라운드를 확인할 때 쓴다. 다만 **발언에 필요한 것은 이 도구가
+    아니라 meeting_get_briefing** 이다(페르소나·인용 가능한 근거를 함께 준다). 폐회한
+    회의의 전문은 meeting_minutes 를 쓴다.
+
+    돌려주는 것 — 회의 메타(주제·유형·상태) · 현재 라운드와 그 규약(인용 필수 여부) ·
+    턴 수 · 최근 논점 몇 줄 · 다음 발언자 · 전달 원장 요약(이미 전달한 카드·근거 수).
+    읽기 전용이라 몇 번 불러도 회의 상태가 바뀌지 않는다.
+    """
     state = get_session()
     engine = _engine()
     try:
@@ -840,10 +972,21 @@ def meeting_status(meeting_id: str) -> dict:
     return ok_envelope(state, data.model_dump(mode="json"), INSTR_STATUS, meeting_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 @_with_ledger
-def meeting_close(meeting_id: str) -> dict:
-    """회의를 폐회하고 회의록(minutes.md)을 생성해 경로와 요약 통계를 반환한다."""
+def meeting_close(meeting_id: _MeetingId) -> dict:
+    """회의를 닫고 회의록을 만든다 — 심의 결과를 산출물로 넘기기 전의 마지막 걸음이다.
+
+    모든 라운드가 끝났을 때 부른다. 폐회 뒤에는 턴을 더 낼 수 없고, scenario_build 가
+    이 회의의 결정·산출물을 읽어 시나리오를 조립할 수 있게 된다. 아직 진행 중인지
+    확인하려면 meeting_status 를 쓴다.
+
+    돌려주는 것 — 회의록 파일 경로와 요약 통계(총 턴 수 · 결정 수 · 액션아이템 수 ·
+    미해결 쟁점 수). 이미 닫힌 회의를 다시 닫아도 같은 결과가 온다.
+    """
     state = get_session()
     engine = _engine()
     try:
@@ -880,9 +1023,32 @@ def meeting_close(meeting_id: str) -> dict:
 # ── 파이프라인 툴 4종 (wdpipeline 지연 import — 병렬 개발 계약) ────────
 
 
-@mcp.tool()
-def report_ingest(file: str, assets_dir: str | None = None, run_id: str | None = None) -> dict:
-    """ReportArchive 복붙 JSON 파일을 정규화해 data/pipeline/{run_id}/report.norm.json으로 저장한다."""
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False,
+    idempotentHint=False, openWorldHint=False,
+))
+def report_ingest(
+    file: Annotated[str, Field(
+        description="ReportArchive 보고서 JSON 파일 경로. 이 프로세스가 읽을 수 있는 자리여야 한다.",
+        min_length=1)],
+    assets_dir: Annotated[str | None, Field(
+        description="보고서가 가리키는 그림·표 파일이 있는 디렉터리. 없으면 본문만 쓴다.")] = None,
+    run_id: Annotated[str | None, Field(
+        description="쓸 실행 id 를 직접 정한다. 비우면 서버가 만든다 — 같은 보고서를 다시 "
+                    "넣으면서 같은 id 를 주면 그 자리를 덮는다.")] = None,
+) -> dict:
+    """ReportArchive 보고서 JSON 을 읽어 파이프라인이 쓰는 꼴로 정규화해 저장한다.
+
+    모든 작업의 입구다 — 여기서 받은 run_id 로 report_fragmentize(조각 내기) →
+    meeting_start(심의) → scenario_build(조립) → render_submit(산출) 로 이어진다.
+
+    받는 꼴 — `_type: report_archive_draft_v1`. 본문은 페이지의 `content` 에 블록 id 별로
+    있고, rich_text 는 {"markdown": ...}, heading 은 {"text": ...} 다. props 의
+    default_text 는 본문이 아니다 — 텍스트를 가진 블록이 하나도 없으면 통째로 거절한다.
+
+    돌려주는 것 — run_id · 정규화 파일 경로 · 제목 · 블록 수 · 뽑힌 텍스트 수.
+    run_id 를 직접 주면 그 자리를 덮는다.
+    """
     state = get_session()
     mod, err = _lazy_import("wdpipeline.ingest")
     if mod is None:
@@ -934,12 +1100,21 @@ def report_ingest(file: str, assets_dir: str | None = None, run_id: str | None =
     return ok_envelope(state, data.model_dump(mode="json"), INSTR_INGESTED)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 @_block_owned
-def report_fragmentize(run_id: str) -> dict:
-    """정규화 보고서를 Claim/Evidence/Case/Metric/CTA 조각으로 분해해 fragments.json으로 저장한다.
+def report_fragmentize(run_id: _RunId) -> dict:
+    """정규화한 보고서를 심의가 인용할 수 있는 **조각**으로 쪼갠다.
 
-    frag_id 목록은 이후 회의(meeting_start run_id=...)의 인용 화이트리스트가 된다.
+    report_ingest 바로 다음 걸음이다. 여기서 나온 frag_id 들이 meeting_start(run_id=…)의
+    **인용 화이트리스트**가 된다 — 이 단계를 건너뛰면 인용 필수 라운드에서 전문가가
+    아무 근거도 댈 수 없다.
+
+    조각 종류 — Claim(주장) · Evidence(근거) · Case(사례) · Metric(수치) · CTA(요청).
+    돌려주는 것 — run_id · fragments.json 경로 · 종류별 개수 · frag_id 목록.
+    같은 run 을 다시 부르면 같은 조각이 나온다.
     """
     state = get_session()
     mod, err = _lazy_import("wdpipeline.fragmentize")
@@ -982,13 +1157,25 @@ def report_fragmentize(run_id: str) -> dict:
     return ok_envelope(state, data.model_dump(mode="json"), INSTR_FRAGMENTIZED)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True,
+    idempotentHint=False, openWorldHint=False,
+))
 @_block_owned
 @_with_ledger
-def scenario_build(meeting_id: str, run_id: str | None = None) -> dict:
-    """회의 산출물(decision·scenario_patch)을 집계하고 규칙 기반 ScenarioDoc을 조립·검증·저장한다.
+def scenario_build(
+    meeting_id: _MeetingId,
+    run_id: Annotated[str | None, Field(
+        description="쓸 실행 id. 비우면 meeting_start 에 연결했던 run 을 쓴다.")] = None,
+) -> dict:
+    """폐회한 심의의 결정을 모아 시나리오(씬 목록)를 조립한다 — 심의와 산출물을 잇는 걸음이다.
 
-    run_id 미지정 시 meeting_start에 연결했던 run을 쓴다. 산출은 data/pipeline/{run_id}/scenario.json.
+    meeting_close 뒤에 부른다. 회의가 낸 decision · scenario_patch 산출물을 집계해 포맷의
+    골격대로 씬을 배치하고, 각 씬 데이터를 템플릿 스키마(자수 상한 포함)에 맞게 다듬는다.
+    LLM 을 부르지 않는 규칙 기반이다. 만든 뒤 고치려면 scenario_patch 를 쓴다.
+
+    돌려주는 것 — 시나리오 파일 경로 · 씬 수 · 총 길이 · 씬별 요약. **기존 시나리오가 있으면
+    통째로 덮는다** — 손으로 고친 것이 있다면 먼저 챙겨라.
     """
     state = get_session()
     mod, err = _lazy_import("wdpipeline.scenario")
@@ -1072,19 +1259,35 @@ def scenario_build(meeting_id: str, run_id: str | None = None) -> dict:
 # ── 렌더 툴 2종 ───────────────────────────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False,
+    idempotentHint=False, openWorldHint=True,
+))
 @_block_owned
 def render_submit(
-    scenario_path: str | None = None,
-    targets: list[str] | None = None,
-    build_dir: str | None = None,
-    entry: str | None = None,
-    fps: int | None = None,
-    run_dir: str | None = None,
-    doc_style: str = "report",
-    pptx_mode: str = "hybrid",
-    pptx_verify: bool = False,
-    narration: bool = False,
+    scenario_path: Annotated[str | None, Field(
+        description="ScenarioDoc JSON 경로(data/pipeline/{run_id}/scenario.json). "
+                    "build_dir 와 둘 중 하나는 있어야 한다.")] = None,
+    targets: Annotated[list[RenderTargetArg] | None, Field(
+        description="낼 산출물. 비우거나 주지 않으면 ['video'] 다.", max_length=5)] = None,
+    build_dir: Annotated[str | None, Field(
+        description="기성 렌더 패키지 디렉터리(data/build/{slug}). entry 와 함께 쓴다.")] = None,
+    entry: Annotated[str | None, Field(
+        description="build_dir 안의 엔트리 html 이름. 기본은 index.html 이다.")] = None,
+    fps: Annotated[int | None, Field(
+        description="영상 프레임레이트(초당 프레임). 기본은 configs/render.toml 값이다.",
+        ge=1, le=120)] = None,
+    run_dir: Annotated[str | None, Field(
+        description="문서 타깃(html·pdf·docx)이 쓰는 실행 디렉터리. scenario_path 를 주면 "
+                    "그 상위를 자동으로 쓴다.")] = None,
+    doc_style: Annotated[DocStyleArg, Field(description="문서 타깃의 글 꼴.")] = "report",
+    pptx_mode: Annotated[PptxModeArg, Field(
+        description="hybrid 는 글자를 편집할 수 있게, image 는 화면 그대로 그림 한 장으로 낸다.")] = "hybrid",
+    pptx_verify: Annotated[bool, Field(
+        description="hybrid 좌표 검증 — 숨긴 글자가 텍스트박스에 덮이는지 실측한다. 캡처가 2배 든다.")] = False,
+    narration: Annotated[bool, Field(
+        description="VoiceRecorder 로 내레이션을 합성해 실측 길이로 씬을 다시 잡고 먹싱한다. "
+                    "네트워크가 필요하고 video 타깃이 있어야 한다.")] = False,
 ) -> dict:
     """렌더 잡을 등록한다 — 백그라운드 스레드가 (필요 시) 빌드 후 산출물을 export 한다.
 
@@ -1197,9 +1400,23 @@ def _artifact_urls(job) -> dict[str, str]:
     }
 
 
-@mcp.tool()
-def render_status(job_id: str) -> dict:
-    """렌더 잡 상태·산출물 경로/열람 URL을 조회한다 (data/render_jobs/{job_id}.json이 진실)."""
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
+def render_status(
+    job_id: Annotated[str, Field(
+        description="render_submit 이 돌려준 잡 id.", min_length=1)],
+) -> dict:
+    """렌더 잡이 어디까지 왔는지, 산출물이 어디 있는지 조회한다.
+
+    render_submit 이 백그라운드로 돌리므로 그 뒤 이 도구로 따라본다. 끝날 때까지
+    되풀이해 부르면 된다 — 읽기 전용이라 몇 번 불러도 잡에 영향이 없다.
+
+    돌려주는 것 — 상태(queued · building · rendering · done · failed) · 요청한 타깃과
+    실제로 나온 산출물의 경로 · 내려받기 URL · 실패했으면 그 사유. 상태의 진실은
+    data/render_jobs/{job_id}.json 이고 이 도구는 그 파일을 읽는다.
+    """
     state = get_session()
     job = jobs.read_job(job_id)
     # 확인된 주인이 MCP 로 렌더를 맡길 수 있게 되면(W-18) 주인 있는 run 위의 잡이 생긴다 — 잡 id 만으로
@@ -1217,12 +1434,32 @@ def render_status(job_id: str) -> dict:
 # ── QA 툴 1종 (wdqa 지연 import — 병렬 개발 계약) ─────────────────────
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 @_block_owned
-def qa_run(build_path: str, gates: list[str] | None = None, scenario_path: str | None = None) -> dict:
-    """빌드 디렉터리에 품질 게이트를 실행해 리포트를 반환한다.
+def qa_run(
+    build_path: Annotated[str, Field(
+        description="게이트를 돌릴 렌더 패키지 디렉터리(data/build/{slug}).", min_length=1)],
+    gates: Annotated[list[GateNameArg] | None, Field(
+        description="돌릴 게이트. 번호·이름 둘 다 받는다. 비우면 일곱 전부 돈다.",
+        max_length=7)] = None,
+    scenario_path: Annotated[str | None, Field(
+        description="데이터 게이트(1·2)가 볼 ScenarioDoc JSON 경로. 없으면 그 둘을 건너뛴다.")] = None,
+) -> dict:
+    """렌더 패키지에 품질 게이트 일곱을 돌려 산출물이 쓸 만한지 판정한다.
 
-    리포트는 지식카드로 등록되어 다음 심의의 인용 근거가 된다 (PLAN §7).
+    빌드를 마친 뒤, 영상·슬라이드로 내보내기 전에 부른다. 무엇을 보는지 — ①매핑
+    ②길이(내레이션 대 씬 길이) ③대비 ④최소 글자 크기 ⑤오버플로(자기 상자 넘침 ·
+    스테이지 이탈 · safe margin · 형제 글자 겹침 · 부모 상자 이탈) ⑥결정성 ⑦경계 프레임.
+    gates 로 일부만 고를 수 있다.
+
+    돌려주는 것 — passed 와 위반 목록(게이트 번호 · 규칙 · 씬 · 심각도 · 설명). error 가
+    하나라도 있으면 passed 는 false 다. warning 은 막지 않는다. 리포트는
+    data/qa_reports/ 에 남고 지식카드로 등록돼 다음 심의의 인용 근거가 된다.
+
+    **통과가 "문제없다" 는 뜻은 아니다** — 게이트가 받은 적 없는 질문에는 답하지 않는다.
     """
     state = get_session()
     mod, err = _lazy_import("wdqa.gates")
@@ -1320,13 +1557,31 @@ def _scene_ctx(state, run_id: str):
     return bd, scen, web_run, None
 
 
-@mcp.tool()
-def approval_record(point: str, subject: str, reason: str,
-                    by: str = "", decision: str = "approve") -> dict:
-    """사람 개입 지점(HITL 5종)의 승인·거절을 원장에 남긴다 (PLAN §11).
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False,
+    idempotentHint=False, openWorldHint=False,
+))
+def approval_record(
+    point: Annotated[ApprovalPointArg, Field(description="사람이 개입하는 다섯 지점 중 하나.")],
+    subject: Annotated[str, Field(
+        description="무엇에 대한 승인인지 — 회의 id·실행 id·포맷 id 처럼 되짚을 수 있는 값.",
+        min_length=1, max_length=120)],
+    reason: Annotated[str, Field(
+        description="까닭. 승인이면 비울 수 없다 — 이유 없는 승인은 나중에 아무도 되짚을 수 "
+                    "없다. 비우면 본문이 까닭을 담은 오류 봉투를 돌려준다.")],
+    by: Annotated[str, Field(description="승인한 사람. 비우면 호출자 신원을 쓴다.")] = "",
+    decision: Annotated[ApprovalDecisionArg, Field(description="승인인지 거절인지.")] = "approve",
+) -> dict:
+    """사람이 결재해야 하는 다섯 지점의 승인·거절을 원장에 남긴다.
 
-    point — participants|scenario|shipping|action_items|golden.
-    reason 은 필수다. 이유 없는 승인은 나중에 아무도 되짚을 수 없다.
+    참가자 확정 · 시나리오 확정 · 내보내기 · 액션아이템 · 골든 등록 — 기계가 혼자
+    정하면 안 되는 자리다. 현재 무엇이 막혀 있는지는 approval_status 로 읽는다.
+
+    **까닭(reason)을 비우지 마라.** 이유 없는 승인은 나중에 아무도 되짚을 수 없어서
+    원장에 남겨도 쓸모가 없다. 승인에는 본문이 비어 있으면 거절한다.
+
+    돌려주는 것 — 남긴 기록(지점 · 대상 · 결정 · 사유 · 시각)과 저장 경로. 원장은
+    덧붙이기만 하므로 같은 대상에 기록이 쌓이고 마지막 것이 현재 상태다.
     """
     state = get_session()
     mod, err = _lazy_import("wdcore.approvals")
@@ -1349,9 +1604,25 @@ def approval_record(point: str, subject: str, reason: str,
     )
 
 
-@mcp.tool()
-def approval_status(point: str = "", subject: str = "") -> dict:
-    """승인 원장 조회 — 지점별 기록 수와 막힌(거절된) 항목."""
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
+def approval_status(
+    point: Annotated[ApprovalPointArg | None, Field(
+        description="이 지점만 추린다. 비우면 전 지점을 본다.")] = None,
+    subject: Annotated[str, Field(
+        description="이 대상만 추린다. 비우면 전 대상을 본다.", max_length=120)] = "",
+) -> dict:
+    """사람 개입 지점(HITL) 다섯 곳의 승인·거절 이력을 조회한다.
+
+    "이 산출물을 내보내도 되는가" 처럼 사람의 결재가 필요한 자리가 막혀 있는지 볼 때
+    쓴다. 새 결재를 남기는 것은 approval_record 다 — 이 도구는 읽기만 한다.
+
+    돌려주는 것 — 지점별 기록 수와 **거절로 막힌 항목** 목록. point·subject 를 주면
+    그만 추린다. 원장은 덧붙이기만 하므로 같은 대상에 여러 기록이 쌓일 수 있고,
+    마지막 기록이 현재 상태다.
+    """
     state = get_session()
     mod, err = _lazy_import("wdcore.approvals")
     if mod is None:
@@ -1375,13 +1646,21 @@ def approval_status(point: str = "", subject: str = "") -> dict:
     return ok_envelope(state, data, "막힌 항목은 사유를 해소해야 진행된다.")
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 def metrics_report() -> dict:
-    """성장 지표 — 게이트 1회차 통과율·모듈 재사용률(목표 80%)·심의 토큰 추이.
+    """이 플랫폼이 나아지고 있는지 한 화면으로 본다 — 게이트 통과율·재사용률·토큰 추이.
 
-    "이 플랫폼이 우상향하고 있는가" 를 한 번에 본다(PLAN §11 우상향 장치 ③).
-    1회차 통과율을 보는 이유 — 고칠 때까지 다시 돌리면 전체 통과율은 1 에 수렴한다.
-    재사용률이 목표선 아래면 그만큼 창작 모드가 발동했다는 뜻이다.
+    한 산출물의 품질이 아니라 **흐름**을 보는 도구다. 특정 산출물의 판정은 qa_run 이다.
+
+    왜 1회차 통과율인가 — 고칠 때까지 다시 돌리면 전체 통과율은 1 에 수렴해 아무것도
+    말해 주지 않는다. 처음에 통과했는가만 센다. 모듈 재사용률이 목표선(80%) 아래면
+    그만큼 기존 자산 대신 창작 모드가 발동했다는 뜻이다.
+
+    돌려주는 것 — 게이트 1회차 통과율 · 모듈 재사용률과 목표선 · 심의 토큰 추이.
+    인자가 없고 읽기 전용이다.
     """
     state = get_session()
     mod, err = _lazy_import("wdqa.metrics")
@@ -1399,12 +1678,19 @@ def metrics_report() -> dict:
     return ok_envelope(state, data, hint)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 def format_list() -> dict:
-    """포맷 카탈로그 — 어떤 골격(씬 역할 순서)으로 만들 수 있는지의 정본 목록.
+    """만들 수 있는 **장르**의 정본 목록 — 어떤 골격으로 발표자료를 낼지 고르는 자리다.
 
-    meeting_start 의 format_id 와 scenario_build 의 조립 골격이 여기서 나온다.
-    status 가 draft 면 아직 심의를 거치지 않은 초안이다(쓸 수는 있다).
+    meeting_start 의 format_id 와 scenario_build 의 조립 골격이 여기서 나온다. 씬 하나하나의
+    템플릿을 보려면 module_list 를 쓴다 — 이 도구는 그보다 윗단(씬 역할의 순서)이다.
+
+    돌려주는 것 — 포맷마다 id · 무대 크기 · 골격(역할 순서) · 상태 · 골든 산출물.
+    status 가 active 면 심의를 거쳐 회귀선(골든)을 가진 장르이고, draft 면 아직 심의 전
+    초안이다 — 쓸 수는 있지만 품질을 보증하지 않는다.
     """
     state = get_session()
     mod, err = _lazy_import("wdpipeline.format")
@@ -1420,13 +1706,22 @@ def format_list() -> dict:
     )
 
 
-@mcp.tool()
-def module_list(kind: str | None = None) -> dict:
-    """모듈·템플릿 카탈로그를 반환한다 — 씬을 무엇으로 채울 수 있는지의 정본 목록.
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
+def module_list(
+    kind: Annotated[ModuleKindArg | None, Field(
+        description="이 종류만 추린다. 비우면 전부 돌려준다.")] = None,
+) -> dict:
+    """씬을 무엇으로 채울 수 있는지의 정본 목록 — 템플릿·은유·테마 카탈로그다.
 
-    브리핑의 축약 인덱스는 회의 중 1회만 실리므로, 회의 밖에서(예: scenario_patch 로
-    tpl 을 갈아끼울 때) 고를 수 있는 것을 보려면 이 도구를 쓴다.
-    kind 를 주면 그 종류만 추린다 (scene-template / metaphor / theme).
+    scenario_patch 로 씬의 tpl 을 갈아끼울 때 고를 수 있는 값을 여기서 본다. 장르(씬 역할의
+    순서)를 고르는 것은 한 단 위의 format_list 다. 심의 중에는 브리핑이 축약 인덱스를
+    1회만 싣고 말므로, 회의 밖에서 다시 보려면 이 도구를 쓴다.
+
+    돌려주는 것 — 모듈마다 id · 종류 · 한 줄 설명 · 쓰이는 자리. kind 로 한 종류만 추린다.
+    목록이 길어 잘릴 수 있고, 잘렸으면 truncated·total 로 밝힌다.
     """
     state = get_session()
     index = _load_module_index()
@@ -1445,9 +1740,23 @@ def module_list(kind: str | None = None) -> dict:
     )
 
 
-@mcp.tool()
-def meeting_list(limit: int = 20) -> dict:
-    """저장된 심의 목록을 최신순으로 반환한다 (id·유형·주제·상태·생성시각)."""
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
+def meeting_list(
+    limit: Annotated[int, Field(
+        description="돌려줄 회의 수의 최대치. 최근 것부터 센다.", ge=1, le=200)] = 20,
+) -> dict:
+    """저장된 심의를 최신순으로 훑는다 — 어떤 회의가 있었는지 찾는 입구다.
+
+    회의 id 를 모를 때 여기서 찾아 meeting_status(진행 상황) · meeting_minutes(폐회한
+    회의록) 로 넘어간다. 회의를 새로 여는 것은 meeting_start 다.
+
+    돌려주는 것 — 회의마다 id · 유형 · 주제 · 상태 · 생성시각. limit 로 자르며 기본 20,
+    최대 200 이다. 잘렸으면 truncated·total 로 밝힌다. 남의 주인 있는 회의는 목록에
+    나오지 않는다.
+    """
     state = get_session()
     metas = _engine().store.list_meetings()
     rows = [json.loads(m.model_dump_json()) for m in metas]
@@ -1459,9 +1768,20 @@ def meeting_list(limit: int = 20) -> dict:
     )
 
 
-@mcp.tool()
-def meeting_minutes(meeting_id: str) -> dict:
-    """폐회한 심의의 회의록(minutes.md) 원문을 반환한다."""
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
+def meeting_minutes(meeting_id: _MeetingId) -> dict:
+    """폐회한 심의의 회의록 원문(마크다운)을 그대로 돌려준다.
+
+    심의가 무슨 말을 주고받아 그 결론에 닿았는지 읽어야 할 때 쓴다. 진행 중인 회의의
+    현재 상태만 알고 싶으면 meeting_status 를, 어떤 회의들이 있는지 훑으려면
+    meeting_list 를 쓴다 — 이 도구는 **폐회한 회의에만** 쓸 수 있다.
+
+    돌려주는 것 — meeting_id · 회의록 파일 경로 · 본문 전체(markdown). 본문은 턴 수에
+    비례해 길어진다(20턴 심의가 4~6천 자). 폐회 전에 부르면 NOT_CLOSED 오류 봉투가 온다.
+    """
     state = get_session()
     try:
         d = _engine().store.find_dir(meeting_id)
@@ -1485,12 +1805,20 @@ def meeting_minutes(meeting_id: str) -> dict:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 @_block_owned
-def scene_list(run_id: str) -> dict:
-    """씬 목록(name/tpl/dur/내레이션·데이터 요약)을 반환한다 — 핀포인트 수정의 탐색 진입점.
+def scene_list(run_id: _RunId) -> dict:
+    """한 실행의 씬을 쭉 훑는다 — 어디를 고칠지 찾는 입구다.
 
-    잘못 만들어진 씬을 찾으면 scene_html/scene_still 로 확인하고 scenario_patch 로 고쳐라.
+    scenario_build 뒤에 부른다. 여기서 고칠 씬의 name 을 찾아 scene_still(한 장면을 눈으로)
+    · scene_html(움직임까지) 로 확인하고 scenario_patch 로 고친다. 시나리오를 통째로 다시
+    짜려면 scenario_build 다.
+
+    돌려주는 것 — 씬마다 name · 템플릿 · 길이(초) · 내레이션 · 스틸 시각 · 데이터 요약.
+    데이터 요약은 앞부분만 잘라 싣는다(전문이 필요하면 scene_html 의 self 모드를 쓴다).
     """
     state = get_session()
     bd, _scen, _web, err = _scene_ctx(state, run_id)
@@ -1513,14 +1841,31 @@ def scene_list(run_id: str) -> dict:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 @_block_owned
-def scene_html(run_id: str, scene: str, mode: str = "self", still: float | None = None) -> dict:
-    """씬 하나만 도는 엔트리 HTML 을 파일로 저장하고 경로를 반환한다.
+def scene_html(
+    run_id: _RunId,
+    scene: Annotated[str, Field(
+        description="씬 이름. scene_list 가 돌려준 name 을 그대로 쓴다.", min_length=1)],
+    mode: Annotated[SceneHtmlModeArg, Field(
+        description="self 는 JS·토큰·데이터·폰트를 전부 인라인한 자립형 한 파일(수 MB, "
+                    "file:// 로도 열린다). light 는 빌드 자원을 상대경로로 참조하는 경량판이다.")] = "self",
+    still: Annotated[float | None, Field(
+        description="이 시각(초)에서 정지시킨다. 비우면 씬이 돈다.", ge=0)] = None,
+) -> dict:
+    """씬 하나만 도는 HTML 을 만들어 경로를 돌려준다 — 움직임까지 눈으로 보는 길이다.
 
-    mode="self"(기본)는 JS·토큰·데이터·폰트를 전부 인라인한 자립형 단일 html —
-    http 서빙 없이 file:// 로도 열린다 (chat 임베드·파일 첨부용, 수 MB).
-    mode="light"는 빌드 상대 자원 참조 경량판이다. still 지정 시 그 시각에서 정지한다.
+    한 장면만 보면 되면 더 가벼운 scene_still(PNG)을 쓴다. 이 도구는 **애니메이션·전환을
+    봐야 할 때** 쓴다.
+
+    mode 고르는 법 — self(기본)는 JS·토큰·데이터·폰트를 전부 안에 넣은 자립형 한 파일이라
+    `file://` 로도 열리고 첨부·임베드가 된다(대신 수 MB). light 는 빌드 폴더의 자원을
+    상대경로로 참조하는 경량판이라 그 폴더를 서빙할 때만 열린다.
+
+    돌려주는 것 — html_path 와 파일 크기. still 에 시각(초)을 주면 그 지점에서 정지한다.
     """
     state = get_session()
     if mode not in ("light", "self"):
@@ -1555,12 +1900,27 @@ def scene_html(run_id: str, scene: str, mode: str = "self", still: float | None 
     return ok_envelope(state, data.model_dump(mode="json"), instr)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 @_block_owned
-def scene_still(run_id: str, scene: str, t: float | None = None) -> dict:
-    """씬 스틸 PNG 를 캡처해 저장 경로를 반환한다 (t 미지정 = 대표 스틸 시각).
+def scene_still(
+    run_id: _RunId,
+    scene: Annotated[str, Field(
+        description="씬 이름. scene_list 가 돌려준 name 을 그대로 쓴다.", min_length=1)],
+    t: Annotated[float | None, Field(
+        description="캡처할 시각(초). 비우면 그 씬의 대표 스틸 시각을 쓴다.", ge=0)] = None,
+) -> dict:
+    """씬 한 장면을 PNG 로 캡처해 파일 경로를 돌려준다 — 화면을 **눈으로** 확인하는 길이다.
 
-    RenderSession seek 캡처 — 포맷 스펙 stage 원척이며 scene-data 기준으로 캐시된다.
+    조립 결과(JSON)가 맞아도 화면이 틀릴 수 있다. 자리를 옮기거나 자수를 바꾼 뒤에는 이
+    도구로 떠서 봐야 안다. 움직임까지 보려면 scene_html(브라우저에서 여는 자립형 한 파일),
+    씬 목록부터 찾으려면 scene_list 를 쓴다.
+
+    돌려주는 것 — png_path 와 파일 크기. 포맷 스펙의 stage 원척(예 1920×1080)이고
+    scene-data 기준으로 캐시되므로 같은 데이터면 다시 캡처하지 않는다. t 를 비우면 그 씬의
+    대표 스틸 시각을 쓴다.
     """
     state = get_session()
     bd, _scen, web_run, err = _scene_ctx(state, run_id)
@@ -1585,16 +1945,25 @@ def scene_still(run_id: str, scene: str, t: float | None = None) -> dict:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 @_block_owned
-def scenario_revise(run_id: str, slug: str = "") -> dict:
-    """사람이 고친 시나리오와 마지막 빌드를 대조한다 (PLAN §11 사람 편집 왕복).
+def scenario_revise(
+    run_id: _RunId,
+    slug: Annotated[str, Field(
+        description="빌드 슬러그. 비우면 run_id 를 그대로 쓴다.", max_length=80)] = "",
+) -> dict:
+    """사람이 손으로 고친 시나리오가 마지막 빌드와 무엇이 다른지 대조해 돌려준다.
 
-    사람이 scenario.json 을 직접 손봤을 때 **무엇이 바뀌었는지**를 돌려준다. 모르고
-    재렌더하면 편집이 의도대로 들어갔는지 알 수 없다. 반영은 하지 않는다 —
-    반영은 `wda revise --rebuild`, 재심의는 scenario_build 쪽 경로다.
+    사람이 scenario.json 을 직접 열어 고쳤을 때 쓴다. 모르고 다시 렌더하면 그 편집이
+    의도대로 들어갔는지 알 수 없다. 도구로 고치는 길은 scenario_patch 이고, 그쪽은 검증까지
+    한다 — 이 도구는 **읽기 전용이라 아무것도 반영하지 않는다.**
 
-    summary_md 는 재심의 발제문으로 그대로 쓸 수 있다.
+    돌려주는 것 — 씬별 차이 목록과 사람이 읽는 요약(summary_md). 그 요약은 재심의
+    발제문으로 그대로 쓸 수 있다. 실제 반영은 `wda revise --rebuild`, 다시 조립하려면
+    scenario_build 다.
     """
     state = get_session()
     mod, err = _lazy_import("wdpipeline.revise")
@@ -1622,9 +1991,17 @@ def scenario_revise(run_id: str, slug: str = "") -> dict:
     return ok_envelope(state, data, hint)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True,
+    idempotentHint=False, openWorldHint=False,
+))
 @_block_owned
-def scenario_patch(run_id: str, ops: list[dict]) -> dict:
+def scenario_patch(
+    run_id: _RunId,
+    ops: Annotated[list[PatchOp], Field(
+        description="적용할 원자 연산 목록. 하나라도 거부되거나 검증에 실패하면 전체가 "
+                    "취소되고 원본은 그대로 남는다.", max_length=50)],
+) -> dict:
     """핀포인트 패치 — 원자 연산 목록을 정본(patch_scenario)으로 적용·전량 검증·재빌드한다.
 
     연산: set_data{scene,path,value} / set_narration{scene,text} / set_dur{scene,dur} /
@@ -1643,8 +2020,12 @@ def scenario_patch(run_id: str, ops: list[dict]) -> dict:
     if ctx_err:
         return ctx_err
     scenario = json.loads(scen.read_text(encoding="utf-8"))
+    # MCP 길은 PatchOp 모델로 검증돼 들어오고, 웹 길(wdweb.deliberation.call_tool)은 이
+    # 함수를 직접 불러 dict 를 그대로 넘긴다 — 두 길을 모두 받아 dict 로 맞춘다.
+    raw_ops = [o.model_dump(mode="json", exclude_none=True) if hasattr(o, "model_dump") else o
+               for o in ops]
     try:
-        patched, diffs = patch_mod.patch_scenario(scenario, ops)
+        patched, diffs = patch_mod.patch_scenario(scenario, raw_ops)
     except patch_mod.PatchError as exc:
         return error_envelope(
             state, "PATCH_REJECTED", "; ".join(exc.errors[:8]),
